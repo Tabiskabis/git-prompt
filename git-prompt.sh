@@ -4,6 +4,35 @@
 # Distributed under the GNU General Public License, version 2.0.
 #
 # This script allows you to see repository status in your prompt.
+# Vastly dumber+faster than the original __git_ps1, yet somewhat compatible.
+# Inspired by Git for Windows' ludicrous slowness.
+#
+# Using only Bash built-in commands keeps things relatively fast. For the price
+# of losing many of Git's original __git_ps1 rich details and accuracy, such as
+# support for GIT_PS1_SHOWUPSTREAM=true
+#
+# In addition to the original __git_ps1_branch_name, this version tries to set
+# __git_ps1_toplevel to the repo's top-level directory name, and
+# __git_ps1_relpath to the current directory's path relative to the toplevel.
+#
+# Tasks:
+# __git_ps1_branch_name
+# __git_ps1_toplevel
+# __git_ps1_relpath
+#
+# GIT_PS1_DESCRIBE_STYLE
+# GIT_PS1_SHOWCOLORHINTS=true
+# GIT_PS1_SHOWSTASHSTATE
+# GIT_PS1_SHOWDIRTYSTATE
+# GIT_PS1_SHOWCONFLICTSTATE
+# GIT_PS1_SHOWUNTRACKEDFILES
+# GIT_PS1_COMPRESSSPARSESTATE
+# GIT_PS1_STATESEPARATOR
+# GIT_PS1_OMITSPARSESTATE
+# GIT_PS1_HIDE_IF_PWD_IGNORED
+#
+# GIT_PS1_SHOWUPSTREAM
+
 #
 # To enable:
 #
@@ -401,7 +430,7 @@ __git_sequencer_status ()
 # The optional third parameter will be used as printf format string to further
 # customize the output of the git-status string.
 # In this mode you can request colored hints using GIT_PS1_SHOWCOLORHINTS=true
-__git_ps1 ()
+_naive_git_ps1 ()
 {
 	# preserve exit status
 	local exit="$?"
@@ -410,6 +439,7 @@ __git_ps1 ()
 	local ps1pc_start='\u@\h:\w '
 	local ps1pc_end='\$ '
 	local printf_format=' (%s)'
+	local dir="$PWD"
 
 	case "$#" in
 		2|3)	pcmode=yes
@@ -464,43 +494,83 @@ __git_ps1 ()
 	[ -z "${ZSH_VERSION-}" ] || eval '[[ -o PROMPT_SUBST ]]' || ps1_expanded=no
 	[ -z "${BASH_VERSION-}" ] || shopt -q promptvars || ps1_expanded=no
 
-	local repo_info rev_parse_exit_code
-	repo_info="$(git rev-parse --git-dir --is-inside-git-dir \
-		--is-bare-repository --is-inside-work-tree --show-ref-storage-format \
-		--short HEAD 2>/dev/null)"
-	rev_parse_exit_code="$?"
+	local inside_gitdir=""
+	# search for HEAD file
+	while [[ -n "$dir" ]]; do
+		local head_file=""
+		local inside_worktree=false
 
-	if [ -z "$repo_info" ]; then
+		# is there a git-symlink to the gitdir? then this is a worktree          # 2do: what about submodules?
+		if [ -f "$dir/.git" ] && __git_eread "$dir/.git" head_file; then
+			inside_worktree=true
+			head_file="${head_file#gitdir: }/HEAD"
+			# is the path relative?
+			if [[ "${head_file:0:1}" != "/" ]] && [[ "${head_file:1:2}" != ":/" ]]; then
+				head_file="$dir/$head_file"
+			fi
+			# break loop if referenced file exists
+			[[ -e "$head_file" ]] && break
+		fi
+
+		# is this the top-level?
+		head_file="$dir/.git/HEAD"
+		[[ -e "$head_file" ]] && break
+
+		# is this the git-dir?
+		head_file="$dir/HEAD"
+		if [[ -e "$head_file" ]]; then
+			inside_gitdir=true
+			break
+		fi
+
+		# go up to the parent directory
+		dir="${dir%/*}"
+	done
+
+	if [ ! -e "$head_file" ]; then
 		return "$exit"
 	fi
 
+	local g="${head_file:0:-5}"
 	local LF="$__git_LF"
-	local short_sha=""
-	if [ "$rev_parse_exit_code" = "0" ]; then
-		short_sha="${repo_info##*$LF}"
-		repo_info="${repo_info%$LF*}"
-	fi
-	local ref_format="${repo_info##*$LF}"
-	repo_info="${repo_info%$LF*}"
-	local inside_worktree="${repo_info##*$LF}"
-	repo_info="${repo_info%$LF*}"
-	local bare_repo="${repo_info##*$LF}"
-	repo_info="${repo_info%$LF*}"
-	local inside_gitdir="${repo_info##*$LF}"
-	local g="${repo_info%$LF*}"
+#2do:	local short_sha="" # will be read later, if possible
+#2do: if ref_format != files fallback to __git_ps1
 
-	if [ "true" = "$inside_worktree" ] &&
-	   [ -n "${GIT_PS1_HIDE_IF_PWD_IGNORED-}" ] &&
-	   [ "$(git config --bool bash.hideIfPwdIgnored)" != "false" ] &&
-	   git check-ignore -q .
-	then
-		return "$exit"
+	local bare_repo=false
+	local ref_format=unknown
+	local sparseCheckout=unknown
+	local conf
+	if [ "true" = "$inside_worktree" ]; then
+#2do: das funzt nicht bei branches mit slashes/im/namen -> weitersuchen
+		local conf_file="$g/../../config"
+		local refs_file="$g/../../packed-refs"
+	else
+		local conf_file="$g/config"
+		local refs_file="$g/packed-refs"
 	fi
+	# skim the first few lines of the config file. a compromise on speed for usability.
+	local lines=20
+	if test -r "$conf_file"; then while IFS= read -r conf 2>/dev/null && ((lines>0)); do ((lines--))
+		if [[ "$conf" =~ ^[[:blank:]]*bare[[:blank:]]*=[[:blank:]]*true[[:blank:]]*$ ]]; then
+			bare_repo=true
+		fi
+		if [[ "$conf" =~ ^[[:blank:]]*repositoryformatversion[[:blank:]]*=[[:blank:]]*0[[:blank:]]*$ ]]; then
+			ref_format=files
+		fi
+		if [[ "$conf" =~ ^[[:blank:]]*refstorage[[:blank:]]*=[[:blank:]]*reftable[[:blank:]]*$ ]]; then
+			ref_format=reftable
+		fi
+		if [[ "$conf" =~ ^[[:blank:]]*sparseCheckout[[:blank:]]*=[[:blank:]]*true[[:blank:]]*$ ]]; then
+			sparseCheckout=true
+		fi
+	done < "$conf_file"; fi
+
+	# check-ignore takes too long to do properly
 
 	local sparse=""
 	if [ -z "${GIT_PS1_COMPRESSSPARSESTATE-}" ] &&
 	   [ -z "${GIT_PS1_OMITSPARSESTATE-}" ] &&
-	   [ "$(git config --bool core.sparseCheckout)" = "true" ]; then
+	   [ "$sparseCheckout" = "true" ]; then
 		sparse="|SPARSE"
 	fi
 
@@ -552,6 +622,8 @@ __git_ps1 ()
 					head="${head#ref: }"
 					;;
 				*)
+					local full_sha="$head"
+					local short_sha="${head:0:8}"
 					head=""
 				esac
 				;;
@@ -573,7 +645,19 @@ __git_ps1 ()
 				(describe)
 					git describe HEAD ;;
 				(* | default)
-					git describe --tags --exact-match HEAD ;;
+					local ref tag
+
+					# search tag in packed-refs for a bit (another compromise)
+					local lines=50
+					if test -r "$refs_file"; then
+						while IFS= read -r ref && ((lines>0)); do ((lines--))
+							tag="${ref/$full_sha refs\/tags\//}"
+							[[ "$tag" != "$ref" ]] && echo "$tag" && break
+						done < "$refs_file"
+
+						git describe --tags --exact-match HEAD
+					fi
+					;;
 				esac 2>/dev/null)" ||
 
 				b="$short_sha..."
