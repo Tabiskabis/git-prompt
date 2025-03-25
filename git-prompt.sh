@@ -430,8 +430,9 @@ __git_sequencer_status ()
 # The optional third parameter will be used as printf format string to further
 # customize the output of the git-status string.
 # In this mode you can request colored hints using GIT_PS1_SHOWCOLORHINTS=true
-_naive_git_ps1 ()
+__naive_git_ps1 ()
 {
+	#set -x
 	# preserve exit status
 	local exit="$?"
 	local pcmode=no
@@ -549,7 +550,7 @@ _naive_git_ps1 ()
 		local refs_file="$g/packed-refs"
 	fi
 	# skim the first few lines of the config file. a compromise on speed for usability.
-	local lines=20
+	local lines=10
 	if test -r "$conf_file"; then while IFS= read -r conf 2>/dev/null && ((lines>0)); do ((lines--))
 		if [[ "$conf" =~ ^[[:blank:]]*bare[[:blank:]]*=[[:blank:]]*true[[:blank:]]*$ ]]; then
 			bare_repo=true
@@ -634,34 +635,29 @@ _naive_git_ps1 ()
 
 			if test -z "$head"; then
 				detached=yes
-				b="$(
 				case "${GIT_PS1_DESCRIBE_STYLE-}" in
 				(contains)
-					git describe --contains HEAD ;;
+					b="$(2>/dev/null git describe --contains HEAD)" ;;
 				(branch)
-					git describe --contains --all HEAD ;;
+					b="$(2>/dev/null git describe --contains --all HEAD)" ;;
 				(tag)
-					git describe --tags HEAD ;;
+					b="$(2>/dev/null git describe --tags HEAD)" ;;
 				(describe)
-					git describe HEAD ;;
+					b="$(2>/dev/null git describe HEAD)" ;;
 				(* | default)
-					local ref tag
-
-					# search tag in packed-refs for a bit (another compromise)
-					local lines=50
-					if test -r "$refs_file"; then
-						while IFS= read -r ref && ((lines>0)); do ((lines--))
-							tag="${ref/$full_sha refs\/tags\//}"
-							[[ "$tag" != "$ref" ]] && echo "$tag" && break
-						done < "$refs_file"
-
-						git describe --tags --exact-match HEAD
-					fi
+#					local ref tag
+#					# search tag in packed-refs for a bit (big speed loss)
+#					local lines=50
+#					if test -r "$refs_file"; then
+#						while IFS= read -r ref && ((lines>0)); do ((lines--))
+#							tag="${ref/$full_sha refs\/tags\//}"
+#							[[ "$tag" != "$ref" ]] && b="$tag" && break
+#						done < "$refs_file"
+#					fi
+#					#test -z "$b" && b="$(2>/dev/null git describe --tags --exact-match HEAD)"
 					;;
-				esac 2>/dev/null)" ||
-
-				b="$short_sha..."
-				b="($b)"
+				esac
+				test -z "$b" && b="($short_sha...)"
 			else
 				b="$head"
 			fi
