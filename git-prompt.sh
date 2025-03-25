@@ -750,3 +750,108 @@ __naive_git_ps1 ()
 
 	return "$exit"
 }
+
+
+#return
+#unset __naive_git_ps1
+
+__naiver_git_ps1()
+{
+	# preserve exit status first (catches `local ...` otherwise)
+	local exit="$?"
+	local dir="$PWD"
+	local pcmode=no
+	local ps1pc_start='\u@\h:\w '
+	local ps1pc_end='\$ '
+	local printf_format=' (%s)'
+
+	case "$#" in
+		2|3)	pcmode=yes
+			ps1pc_start="$1"
+			ps1pc_end="$2"
+			printf_format="${3:-$printf_format}"
+			# set PS1 to a plain prompt so that we can
+			# simply return early if the prompt should not
+			# be decorated
+			PS1="$ps1pc_start$ps1pc_end"
+		;;
+		0|1)	printf_format="${1:-$printf_format}"
+		;;
+		*)	return "$exit"
+		;;
+	esac
+
+	local ps1_expanded=yes
+	[ -z "${ZSH_VERSION-}" ] || [[ -o PROMPT_SUBST ]] || ps1_expanded=no
+	[ -z "${BASH_VERSION-}" ] || shopt -q promptvars || ps1_expanded=no
+
+	local head_file head gitstring conf ref
+	while [[ -n "$dir" ]]; do # search parent directories Git HEAD file
+		head_file="$dir/.git/HEAD"
+		if [[ -f "$dir/.git" ]]; then
+			# compatibility with Git symlinks (e.g. in worktrees)
+			# this does not work in branches with slashes in their name
+			IFS=$'\r\n' read -r head_file < "$dir/.git" \
+			&& head_file="${head_file#gitdir: }/HEAD" \
+			&& [[ "${head_file:0:1}" != "/" ]] \
+			&& [[ "${head_file:1:2}" != ":/" ]] \
+			&& head_file="$dir/$head_file"
+		fi
+		[[ -e "$head_file" ]] && break
+		head_file="$dir/HEAD"
+		if [[ -f "$head_file" ]]; then # find out if this is a bare repo
+			local count=20 # only skim the first few lines of the file to keep things fast
+			while IFS= read -r conf && ((count>0)); do ((count--))
+				[[ "$conf" == *"bare = true"* ]] && gitstring="BARE:" && break
+			done < "$dir/config"
+			break
+		fi
+		dir="${dir%/*}"
+	done
+	if [[ -z "$gitstring" ]] && [[ "${dir:0-4}" = .git ]]; then
+		gitstring="GIT_DIR!"
+		top_level="${dir%/*}"
+		top_level="${top_level##*/}"
+		relative_path=".${PWD#$dir}"
+	elif [[ -e "$head_file" ]]; then
+		local ref_file="${head_file:0:-4}packed-refs"
+		local rebase_head_file="${head_file:0:-4}REBASE_HEAD"
+		if [[ -f "$rebase_head_file" ]]; then
+			gitstring=
+		fi
+		IFS=$'\r\n' read -r head < "$head_file" || return $exit
+		case "$head" in
+			ref:*) local b=${head#ref: refs/heads/}
+				if [ "$pcmode" = yes ] && [ "$ps1_expanded" = yes ]; then
+					__git_ps1_branch_name=$b
+					b="\${__git_ps1_branch_name}"
+				fi
+				gitstring+="$b"
+			;;
+			"")	;;
+			*)	local shorthash=${head:0:8}
+				if [ "$pcmode" = yes ] && [ "$ps1_expanded" = yes ]; then
+					__git_ps1_branch_name=$shorthash
+					shorthash="\${__git_ps1_branch_name}"
+				fi
+				gitstring+="$shorthash"
+		esac
+		if [[ -n $gitstring ]]; then
+			top_level="${dir##*/}"
+			relative_path=".${PWD#$dir}"
+		fi
+	fi
+
+	if [ "$pcmode" = yes ]; then
+		if [ "${__git_printf_supports_v-}" != yes ]; then
+			gitstring=$(printf -- "$printf_format" "$gitstring")
+		else
+			printf -v gitstring -- "$printf_format" "$gitstring"
+		fi
+		PS1="$ps1pc_start$gitstring$ps1pc_end"
+	elif [[ -n $gitstring ]]; then # im original nur else, meins ist nicht so schlau -> nachbauen
+		printf -- "$printf_format" "$gitstring"
+	fi
+
+	return "$exit"
+}
