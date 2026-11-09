@@ -495,31 +495,29 @@ __naive_git_ps1 ()
 	[ -z "${ZSH_VERSION-}" ] || eval '[[ -o PROMPT_SUBST ]]' || ps1_expanded=no
 	[ -z "${BASH_VERSION-}" ] || shopt -q promptvars || ps1_expanded=no
 
-	local inside_gitdir=""
+	local inside_gitdir=false
+	local head_file=""
 	# search for HEAD file
 	while [[ -n "$dir" ]]; do
-		local head_file=""
-		local inside_worktree=false
-
-		# is there a git-symlink to the gitdir? then this is a worktree          # 2do: what about submodules?
-		if [ -f "$dir/.git" ] && __git_eread "$dir/.git" head_file; then
-			inside_worktree=true
+		head_file=""
+		# is .git a file pointing to the gitdir? then this is a linked worktree or a submodule
+		if [ -f "$dir/.git" ] && { __git_eread "$dir/.git" head_file || [ -n "$head_file" ]; }; then
 			head_file="${head_file#gitdir: }/HEAD"
 			# is the path relative?
 			if [[ "${head_file:0:1}" != "/" ]] && [[ "${head_file:1:2}" != ":/" ]]; then
 				head_file="$dir/$head_file"
 			fi
 			# break loop if referenced file exists
-			[[ -e "$head_file" ]] && break
+			[[ -f "$head_file" ]] && break
 		fi
 
 		# is this the top-level?
 		head_file="$dir/.git/HEAD"
-		[[ -e "$head_file" ]] && break
+		[[ -f "$head_file" ]] && break
 
-		# is this the git-dir?
+		# is this the git-dir? (a HEAD file alone is not enough, e.g. .git/logs/HEAD)
 		head_file="$dir/HEAD"
-		if [[ -e "$head_file" ]]; then
+		if [[ -f "$head_file" ]] && [[ -d "$dir/objects" || -f "$dir/commondir" ]]; then
 			inside_gitdir=true
 			break
 		fi
@@ -528,43 +526,52 @@ __naive_git_ps1 ()
 		dir="${dir%/*}"
 	done
 
-	if [ ! -e "$head_file" ]; then
+	# the loop only runs out (instead of breaking) when no repo was found
+	if [[ -z "$dir" ]]; then
 		return "$exit"
 	fi
 
-	local g="${head_file:0:-5}"
+	local g="${head_file%/HEAD}"
 	local LF="$__git_LF"
-#2do:	local short_sha="" # will be read later, if possible
-#2do: if ref_format != files fallback to __git_ps1
+
+	# the common dir holds config, refs and packed-refs. it differs from $g only
+	# in linked worktrees, where $g/commondir points to it. submodules have their
+	# own complete gitdir in .git/modules/<name> and no commondir file.
+	local common=""
+	__git_eread "$g/commondir" common
+	case "$common" in
+	"")	common="$g" ;;
+	/*|?:/*) ;;
+	*)	common="$g/$common" ;;
+	esac
+
+	# reftable repos keep a dummy HEAD ("ref: refs/heads/.invalid") and refs in $common/reftable
+	local ref_format=files
+	[ -d "$common/reftable" ] && ref_format=reftable
 
 	local bare_repo=false
-	local ref_format=unknown
-	local sparseCheckout=unknown
+	local sparseCheckout=false
 	local conf
-	if [ "true" = "$inside_worktree" ]; then
-#2do: das funzt nicht bei branches mit slashes/im/namen -> weitersuchen
-		local conf_file="$g/../../config"
-		local refs_file="$g/../../packed-refs"
-	else
-		local conf_file="$g/config"
-		local refs_file="$g/packed-refs"
-	fi
 	# skim the first few lines of the config file. a compromise on speed for usability.
 	local lines=10
-	if test -r "$conf_file"; then while IFS= read -r conf 2>/dev/null && ((lines>0)); do ((lines--))
-		if [[ "$conf" =~ ^[[:blank:]]*bare[[:blank:]]*=[[:blank:]]*true[[:blank:]]*$ ]]; then
+	if test -r "$common/config"; then while IFS= read -r conf 2>/dev/null && ((lines>0)); do ((lines--))
+		if [[ "$conf" =~ ^[[:blank:]]*bare[[:blank:]]*=[[:blank:]]*(true|yes|on|1)[[:blank:]]*$ ]]; then
 			bare_repo=true
 		fi
-		if [[ "$conf" =~ ^[[:blank:]]*repositoryformatversion[[:blank:]]*=[[:blank:]]*0[[:blank:]]*$ ]]; then
-			ref_format=files
-		fi
-		if [[ "$conf" =~ ^[[:blank:]]*refstorage[[:blank:]]*=[[:blank:]]*reftable[[:blank:]]*$ ]]; then
-			ref_format=reftable
-		fi
-		if [[ "$conf" =~ ^[[:blank:]]*sparseCheckout[[:blank:]]*=[[:blank:]]*true[[:blank:]]*$ ]]; then
+		if [[ "$conf" =~ ^[[:blank:]]*sparse[cC]heckout[[:blank:]]*=[[:blank:]]*(true|yes|on|1)[[:blank:]]*$ ]]; then
 			sparseCheckout=true
 		fi
-	done < "$conf_file"; fi
+	done < "$common/config"; fi
+	# git sparse-checkout writes core.sparseCheckout to the per-worktree config.
+	# this file only exists with extensions.worktreeConfig and is short, so read it all.
+	if [ "$sparseCheckout" = false ] && test -r "$g/config.worktree"; then
+		while IFS= read -r conf 2>/dev/null; do
+			if [[ "$conf" =~ ^[[:blank:]]*sparse[cC]heckout[[:blank:]]*=[[:blank:]]*(true|yes|on|1)[[:blank:]]*$ ]]; then
+				sparseCheckout=true
+				break
+			fi
+		done < "$g/config.worktree"
+	fi
 
 	# check-ignore takes too long to do properly
 
@@ -579,6 +586,9 @@ __naive_git_ps1 ()
 	local b=""
 	local step=""
 	local total=""
+	local head=""
+	local full_sha=""
+	local short_sha=""
 	if [ -d "$g/rebase-merge" ]; then
 		__git_eread "$g/rebase-merge/head-name" b
 		__git_eread "$g/rebase-merge/msgnum" step
@@ -610,8 +620,6 @@ __naive_git_ps1 ()
 			# symlink symbolic ref
 			b="$(git symbolic-ref HEAD 2>/dev/null)"
 		else
-			local head=""
-
 			case "$ref_format" in
 			files)
 				if ! __git_eread "$g/HEAD" head; then
@@ -623,13 +631,17 @@ __naive_git_ps1 ()
 					head="${head#ref: }"
 					;;
 				*)
-					local full_sha="$head"
-					local short_sha="${head:0:8}"
+					full_sha="$head"
+					short_sha="${head:0:8}"
 					head=""
 				esac
 				;;
 			*)
-				head="$(git symbolic-ref HEAD 2>/dev/null)"
+				if ! head="$(git symbolic-ref HEAD 2>/dev/null)"; then
+					head=""
+					full_sha="$(git rev-parse --verify --quiet HEAD 2>/dev/null)"
+					short_sha="${full_sha:0:8}"
+				fi
 				;;
 			esac
 
@@ -648,11 +660,11 @@ __naive_git_ps1 ()
 #					local ref tag
 #					# search tag in packed-refs for a bit (big speed loss)
 #					local lines=50
-#					if test -r "$refs_file"; then
+#					if test -r "$common/packed-refs"; then
 #						while IFS= read -r ref && ((lines>0)); do ((lines--))
 #							tag="${ref/$full_sha refs\/tags\//}"
 #							[[ "$tag" != "$ref" ]] && b="$tag" && break
-#						done < "$refs_file"
+#						done < "$common/packed-refs"
 #					fi
 #					#test -z "$b" && b="$(2>/dev/null git describe --tags --exact-match HEAD)"
 					;;
@@ -669,7 +681,9 @@ __naive_git_ps1 ()
 	fi
 
 	local conflict="" # state indicator for unresolved conflicts
-	if [ "${GIT_PS1_SHOWCONFLICTSTATE-}" = "yes" ] &&
+	# only look for conflicts during merge/rebase/am/cherry-pick/revert/bisect.
+	# a compromise on accuracy for speed: misses e.g. conflicts from stash pop.
+	if [ "${GIT_PS1_SHOWCONFLICTSTATE-}" = "yes" ] && [ -n "$r" ] &&
 	   [ "$(git ls-files --unmerged 2>/dev/null)" ]; then
 		conflict="|CONFLICT"
 	fi
@@ -689,13 +703,18 @@ __naive_git_ps1 ()
 		else
 			b="GIT_DIR!"
 		fi
-	elif [ "true" = "$inside_worktree" ]; then
+	else # inside the work tree. these opt-in indicators all need git.
 		if [ -n "${GIT_PS1_SHOWDIRTYSTATE-}" ] &&
 		   [ "$(git config --bool bash.showDirtyState)" != "false" ]
 		then
 			git diff --no-ext-diff --quiet || w="*"
 			git diff --no-ext-diff --cached --quiet || i="+"
-			if [ -z "$short_sha" ] && [ -z "$i" ]; then
+			# "#" marks an unborn branch (no commit yet). a loose ref
+			# proves otherwise without git, packed refs need rev-parse.
+			if [ -z "$i" ] && [ -z "$full_sha" ] &&
+			   ! { [ -n "$head" ] && [ -f "$common/$head" ]; } &&
+			   ! git rev-parse --verify --quiet HEAD >/dev/null 2>&1
+			then
 				i="#"
 			fi
 		fi
@@ -785,62 +804,73 @@ __naiver_git_ps1()
 	[ -z "${ZSH_VERSION-}" ] || [[ -o PROMPT_SUBST ]] || ps1_expanded=no
 	[ -z "${BASH_VERSION-}" ] || shopt -q promptvars || ps1_expanded=no
 
-	local head_file head gitstring conf ref
+	# globals for use in PS1. reset them, they'd go stale outside of a repo.
+	__git_ps1_toplevel=""
+	__git_ps1_relpath=""
+
+	local head_file="" head="" gitstring="" conf b
+	local inside_gitdir=no
 	while [[ -n "$dir" ]]; do # search parent directories Git HEAD file
-		head_file="$dir/.git/HEAD"
 		if [[ -f "$dir/.git" ]]; then
-			# compatibility with Git symlinks (e.g. in worktrees)
-			# this does not work in branches with slashes in their name
-			IFS=$'\r\n' read -r head_file < "$dir/.git" \
+			# .git file pointing to the gitdir (linked worktrees, submodules)
+			# read returns 1 without trailing newline, but still sets head_file
+			head_file=""
+			{ IFS=$'\r\n' read -r head_file < "$dir/.git" || [[ -n "$head_file" ]]; } \
 			&& head_file="${head_file#gitdir: }/HEAD" \
 			&& [[ "${head_file:0:1}" != "/" ]] \
 			&& [[ "${head_file:1:2}" != ":/" ]] \
 			&& head_file="$dir/$head_file"
+			[[ -f "$head_file" ]] && break
 		fi
-		[[ -e "$head_file" ]] && break
+		head_file="$dir/.git/HEAD"
+		[[ -f "$head_file" ]] && break
 		head_file="$dir/HEAD"
-		if [[ -f "$head_file" ]]; then # find out if this is a bare repo
-			local count=20 # only skim the first few lines of the file to keep things fast
-			while IFS= read -r conf && ((count>0)); do ((count--))
-				[[ "$conf" == *"bare = true"* ]] && gitstring="BARE:" && break
-			done < "$dir/config"
+		# a HEAD file alone is not enough (e.g. .git/logs/HEAD)
+		if [[ -f "$head_file" ]] && [[ -d "$dir/objects" || -f "$dir/commondir" ]]; then
+			inside_gitdir=yes
 			break
 		fi
 		dir="${dir%/*}"
 	done
-	if [[ -z "$gitstring" ]] && [[ "${dir:0-4}" = .git ]]; then
+	# the loop only runs out (instead of breaking) when no repo was found
+	[[ -n "$dir" ]] || return "$exit"
+
+	if [[ "$inside_gitdir" = yes ]]; then
+		# find out if this is a bare repo or the gitdir of a work tree
 		gitstring="GIT_DIR!"
-		top_level="${dir%/*}"
-		top_level="${top_level##*/}"
-		relative_path=".${PWD#$dir}"
-	elif [[ -e "$head_file" ]]; then
-		local ref_file="${head_file:0:-4}packed-refs"
-		local rebase_head_file="${head_file:0:-4}REBASE_HEAD"
-		if [[ -f "$rebase_head_file" ]]; then
-			gitstring=
-		fi
-		IFS=$'\r\n' read -r head < "$head_file" || return $exit
-		case "$head" in
-			ref:*) local b=${head#ref: refs/heads/}
-				if [ "$pcmode" = yes ] && [ "$ps1_expanded" = yes ]; then
-					__git_ps1_branch_name=$b
-					b="\${__git_ps1_branch_name}"
-				fi
-				gitstring+="$b"
-			;;
-			"")	;;
-			*)	local shorthash=${head:0:8}
-				if [ "$pcmode" = yes ] && [ "$ps1_expanded" = yes ]; then
-					__git_ps1_branch_name=$shorthash
-					shorthash="\${__git_ps1_branch_name}"
-				fi
-				gitstring+="$shorthash"
-		esac
-		if [[ -n $gitstring ]]; then
-			top_level="${dir##*/}"
-			relative_path=".${PWD#$dir}"
+		if [[ -r "$dir/config" ]]; then
+			local count=20 # only skim the first few lines of the file to keep things fast
+			while IFS= read -r conf && ((count>0)); do ((count--))
+				[[ "$conf" == *"bare = true"* ]] && gitstring="BARE:" && break
+			done < "$dir/config"
 		fi
 	fi
+
+	if [[ "$gitstring" = "GIT_DIR!" ]]; then
+		__git_ps1_toplevel="${dir%/*}"
+		__git_ps1_toplevel="${__git_ps1_toplevel##*/}"
+	else
+		{ IFS=$'\r\n' read -r head < "$head_file" || [[ -n "$head" ]]; } || return "$exit"
+		case "$head" in
+			"ref: refs/heads/.invalid")
+				# reftable: HEAD is a dummy, ask git
+				b="$(git symbolic-ref --short HEAD 2>/dev/null)" ||
+				b="$(git rev-parse --short=8 --verify --quiet HEAD 2>/dev/null)"
+			;;
+			ref:*)	b=${head#ref: }
+				b=${b#refs/heads/}
+			;;
+			*)	b=${head:0:8}
+		esac
+		[[ -n "$b" ]] || return "$exit"
+		if [ "$pcmode" = yes ] && [ "$ps1_expanded" = yes ]; then
+			__git_ps1_branch_name=$b
+			b="\${__git_ps1_branch_name}"
+		fi
+		gitstring+="$b"
+		__git_ps1_toplevel="${dir##*/}"
+	fi
+	__git_ps1_relpath=".${PWD#"$dir"}"
 
 	if [ "$pcmode" = yes ]; then
 		if [ "${__git_printf_supports_v-}" != yes ]; then
@@ -849,7 +879,7 @@ __naiver_git_ps1()
 			printf -v gitstring -- "$printf_format" "$gitstring"
 		fi
 		PS1="$ps1pc_start$gitstring$ps1pc_end"
-	elif [[ -n $gitstring ]]; then # im original nur else, meins ist nicht so schlau -> nachbauen
+	else
 		printf -- "$printf_format" "$gitstring"
 	fi
 
